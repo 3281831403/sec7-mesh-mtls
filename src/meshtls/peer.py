@@ -20,35 +20,40 @@ def normalize_sans(sans):
     for item in sans:
         if not isinstance(item, str):
             return None
-        text = item.strip()
+        if "://" in item:
+            # URI SANs are carried verbatim, including casing and whitespace.
+            uris.append(item)
+            continue
+        text = item.strip().rstrip(".").lower()
         if not text:
             return None
-        if "://" in text:
-            uris.append(text)
-        else:
-            if not text:
-                return None
-            if text not in dns:
-                dns.append(text)
+        if text not in dns:
+            dns.append(text)
     return {"dns": dns, "uris": uris}
 
 
 def _identity_parts(uri):
     if not isinstance(uri, str):
         return None
-    if "://" not in uri:
+    prefix = "spiffe://"
+    if not uri.startswith(prefix):
         return None
-    rest = uri.split("://", 1)[1]
+    rest = uri[len(prefix):]
     if not rest or any(mark in rest for mark in ("?", "#", "@")):
         return None
-    domain, _, path = rest.partition("/")
-    segments = [segment for segment in path.split("/") if segment]
-    if len(segments) < 4 or segments[0] != "ns" or segments[2] != "sa":
+    domain, sep, path = rest.partition("/")
+    if not sep or not domain:
+        return None
+    segments = path.split("/")
+    if len(segments) != 4 or segments[0] != "ns" or segments[2] != "sa":
+        return None
+    namespace, service_account = segments[1], segments[3]
+    if not namespace or not service_account:
         return None
     return {
         "trust_domain": domain.lower(),
-        "namespace": segments[1],
-        "service_account": segments[3],
+        "namespace": namespace,
+        "service_account": service_account,
     }
 
 
@@ -64,6 +69,9 @@ def parse_peer(raw):
         dns_sans = []
     if not isinstance(uri_sans, list) or not isinstance(dns_sans, list):
         return None
+    # Every URI SAN must use the spiffe:// scheme.
+    if any(not isinstance(item, str) or not item.startswith("spiffe://") for item in uri_sans):
+        return None
     sans = normalize_sans(list(uri_sans) + list(dns_sans))
     if sans is None:
         return None
@@ -75,6 +83,8 @@ def parse_peer(raw):
             identity = parts
             identity_uri = item
             break
+    if identity is None:
+        return None
     serial = raw.get("serial")
     if not isinstance(serial, str) or not serial or len(serial) > 64:
         return None
@@ -128,15 +138,20 @@ def verify_peer(peer, trust, now):
         _signature_material(peer).encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    if not peer.get("signature"):
+    signature = peer.get("signature")
+    if not isinstance(signature, str) or not signature:
         return False
-    if not isinstance(now, int):
+    if not hmac.compare_digest(expected, signature):
+        return False
+    if not isinstance(now, int) or isinstance(now, bool):
         return False
     not_before = peer.get("not_before")
     not_after = peer.get("not_after")
-    if not isinstance(not_before, int) or not isinstance(not_after, int):
+    if not isinstance(not_before, int) or isinstance(not_before, bool):
         return False
-    if now > not_after:
+    if not isinstance(not_after, int) or isinstance(not_after, bool):
+        return False
+    if now < not_before or now >= not_after:
         return False
     return True
 
@@ -150,7 +165,7 @@ def negotiate_mode(local_mode, peer_mode, port, exempt_ports=None):
     exempt = exempt_ports if isinstance(exempt_ports, list) else []
     mutual = peer_mode == "mtls"
     if local_mode == "STRICT":
-        accepted = True
+        accepted = mutual
         plaintext = not mutual
     elif local_mode == "PERMISSIVE":
         accepted = mutual or port in exempt
@@ -190,12 +205,18 @@ def authorize(policy, peer, method, port):
         rules = []
     if not isinstance(rules, list):
         return invalid
+    # sorted() is stable, so equal priorities keep declaration order.
     ordered = sorted(
         (rule for rule in rules if isinstance(rule, dict)),
         key=lambda rule: rule.get("priority", 0),
     )
     for rule in ordered:
         if not _principal_match(rule.get("principals"), peer):
+            continue
+        methods = rule.get("methods") or []
+        if not isinstance(methods, list):
+            continue
+        if methods and method not in methods:
             continue
         ports = rule.get("ports") or []
         if not isinstance(ports, list):
@@ -204,10 +225,10 @@ def authorize(policy, peer, method, port):
             continue
         action = rule.get("action")
         if action not in ("allow", "deny"):
-            return {"allowed": False, "reason": "invalid action", "rule": rule.get("name")}
+            return {"allowed": False, "reason": "invalid-action", "rule": rule.get("name")}
         reason = rule.get("reason") or rule.get("name") or action
         return {"allowed": action == "allow", "reason": reason, "rule": rule.get("name")}
-    return {"allowed": True, "reason": "no matching rule", "rule": None}
+    return {"allowed": False, "reason": "no-matching-rule", "rule": None}
 
 
 def new_session():
@@ -237,9 +258,13 @@ def advance(session, stage, payload=None):
     """Move exactly one stage forward along the handshake path."""
     if not isinstance(session, dict) or stage not in STAGES:
         return False
-    current = STAGES.index(session.get("stage", "connected"))
-    if STAGES.index(stage) <= current:
-        session["audit"].append("out-of-order:" + stage)
+    current_stage = session.get("stage")
+    if current_stage not in STAGES:
+        return False
+    current = STAGES.index(current_stage)
+    target = STAGES.index(stage)
+    # Repeating a stage or skipping stages is rejected without an audit entry.
+    if target != current + 1:
         return False
     if stage == "handshake":
         if not isinstance(payload, dict):
@@ -276,7 +301,15 @@ def abort(session, reason="abort"):
     """Restore the checkpoint recorded before the last accepted stage."""
     if not isinstance(session, dict):
         return None
-    session["stage"] = "connected"
+    checkpoint = session.get("checkpoint")
+    if not isinstance(checkpoint, dict) or checkpoint.get("stage") not in STAGES:
+        checkpoint = _snapshot(new_session())
+    # Roll every stage artifact back to the checkpoint, discarding later work.
+    session["stage"] = checkpoint["stage"]
+    session["peer"] = copy.deepcopy(checkpoint["peer"])
+    session["mode"] = copy.deepcopy(checkpoint["mode"])
+    session["decision"] = copy.deepcopy(checkpoint["decision"])
+    session["session"] = copy.deepcopy(checkpoint["session"])
     session["audit"].append("abort:" + str(reason))
     return session
 
