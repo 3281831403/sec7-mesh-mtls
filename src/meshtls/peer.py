@@ -20,30 +20,29 @@ def normalize_sans(sans):
     for item in sans:
         if not isinstance(item, str):
             return None
-        text = item.strip()
+        if "://" in item:
+            # URI SANs are preserved verbatim.
+            uris.append(item)
+            continue
+        text = item.strip().rstrip(".").lower()
         if not text:
             return None
-        if "://" in text:
-            uris.append(text)
-        else:
-            if not text:
-                return None
-            if text not in dns:
-                dns.append(text)
+        if text not in dns:
+            dns.append(text)
     return {"dns": dns, "uris": uris}
 
 
 def _identity_parts(uri):
     if not isinstance(uri, str):
         return None
-    if "://" not in uri:
+    scheme, sep, rest = uri.partition("://")
+    if not sep or scheme != "spiffe":
         return None
-    rest = uri.split("://", 1)[1]
     if not rest or any(mark in rest for mark in ("?", "#", "@")):
         return None
     domain, _, path = rest.partition("/")
     segments = [segment for segment in path.split("/") if segment]
-    if len(segments) < 4 or segments[0] != "ns" or segments[2] != "sa":
+    if not domain or len(segments) != 4 or segments[0] != "ns" or segments[2] != "sa":
         return None
     return {
         "trust_domain": domain.lower(),
@@ -71,10 +70,13 @@ def parse_peer(raw):
     identity_uri = None
     for item in uri_sans:
         parts = _identity_parts(item)
-        if parts is not None:
+        if parts is None:
+            return None
+        if identity is None:
             identity = parts
             identity_uri = item
-            break
+    if identity is None:
+        return None
     serial = raw.get("serial")
     if not isinstance(serial, str) or not serial or len(serial) > 64:
         return None
@@ -128,7 +130,10 @@ def verify_peer(peer, trust, now):
         _signature_material(peer).encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    if not peer.get("signature"):
+    signature = peer.get("signature")
+    if not isinstance(signature, str) or not signature:
+        return False
+    if not hmac.compare_digest(expected, signature):
         return False
     if not isinstance(now, int):
         return False
@@ -136,7 +141,9 @@ def verify_peer(peer, trust, now):
     not_after = peer.get("not_after")
     if not isinstance(not_before, int) or not isinstance(not_after, int):
         return False
-    if now > not_after:
+    if now < not_before:
+        return False
+    if now >= not_after:
         return False
     return True
 
@@ -150,7 +157,7 @@ def negotiate_mode(local_mode, peer_mode, port, exempt_ports=None):
     exempt = exempt_ports if isinstance(exempt_ports, list) else []
     mutual = peer_mode == "mtls"
     if local_mode == "STRICT":
-        accepted = True
+        accepted = mutual
         plaintext = not mutual
     elif local_mode == "PERMISSIVE":
         accepted = mutual or port in exempt
@@ -197,6 +204,11 @@ def authorize(policy, peer, method, port):
     for rule in ordered:
         if not _principal_match(rule.get("principals"), peer):
             continue
+        methods = rule.get("methods") or []
+        if not isinstance(methods, list):
+            continue
+        if methods and method not in methods:
+            continue
         ports = rule.get("ports") or []
         if not isinstance(ports, list):
             continue
@@ -207,7 +219,7 @@ def authorize(policy, peer, method, port):
             return {"allowed": False, "reason": "invalid action", "rule": rule.get("name")}
         reason = rule.get("reason") or rule.get("name") or action
         return {"allowed": action == "allow", "reason": reason, "rule": rule.get("name")}
-    return {"allowed": True, "reason": "no matching rule", "rule": None}
+    return {"allowed": False, "reason": "no matching rule", "rule": None}
 
 
 def new_session():
@@ -237,9 +249,11 @@ def advance(session, stage, payload=None):
     """Move exactly one stage forward along the handshake path."""
     if not isinstance(session, dict) or stage not in STAGES:
         return False
-    current = STAGES.index(session.get("stage", "connected"))
-    if STAGES.index(stage) <= current:
-        session["audit"].append("out-of-order:" + stage)
+    current_stage = session.get("stage", "connected")
+    if current_stage not in STAGES:
+        return False
+    current = STAGES.index(current_stage)
+    if STAGES.index(stage) != current + 1:
         return False
     if stage == "handshake":
         if not isinstance(payload, dict):
@@ -276,7 +290,12 @@ def abort(session, reason="abort"):
     """Restore the checkpoint recorded before the last accepted stage."""
     if not isinstance(session, dict):
         return None
-    session["stage"] = "connected"
+    checkpoint = session.get("checkpoint")
+    if not isinstance(checkpoint, dict):
+        checkpoint = {}
+    session["stage"] = checkpoint.get("stage", "connected")
+    for field in _SESSION_FIELDS:
+        session[field] = copy.deepcopy(checkpoint.get(field))
     session["audit"].append("abort:" + str(reason))
     return session
 
